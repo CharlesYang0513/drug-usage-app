@@ -1,0 +1,31 @@
+name: 同步 Google Drive 藥品資料
+
+on:
+  schedule:
+    - cron: "17 1 * * *"   # 每天台灣時間 09:17
+  workflow_dispatch:        # 也可在 Actions 頁面手動按「Run workflow」
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: 增量解析新的 PDF
+        env:
+          GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
+        run: python scripts/sync.py --drive-folder "${{ vars.GDRIVE_FOLDER_ID || '1Nm7mMNX3Grd3d7-f6SdKmPE4ChYfEOPF' }}" --workers 4
+      - name: 有變更才 commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          git diff --cached --quiet && echo "無新資料" || (git commit -m "資料更新 $(date +'%Y-%m-%d')" && git push)
