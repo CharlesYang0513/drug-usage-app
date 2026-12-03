@@ -22,8 +22,9 @@ jobs:
       - name: 增量解析新的 PDF
         env:
           GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
-        run: python scripts/sync.py --drive-folder "${{ vars.GDRIVE_FOLDER_ID || '1Nm7mMNX3Grd3d7-f6SdKmPE4ChYfEOPF' }}" --workers 4
-      - name: 有變更才 commit
+        run: python -u scripts/sync.py --drive-folder "${{ vars.GDRIVE_FOLDER_ID || '1Nm7mMNX3Grd3d7-f6SdKmPE4ChYfEOPF' }}" --workers 2
+      - name: 有變更才 commit（前一步失敗也保存已完成的月份）
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

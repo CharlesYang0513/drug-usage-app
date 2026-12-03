@@ -17,6 +17,8 @@ import json
 import os
 import sys
 import tempfile
+import time
+import traceback
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,12 +70,24 @@ def fetch(item: dict, tmpdir: Path) -> Path:
     if kind == "local":
         return Path(ref)
     dst = tmpdir / f"{ref}{Path(item['name']).suffix}"
-    with requests.get(f"{API}/{ref}", params={"alt": "media", "key": key}, stream=True, timeout=300) as r:
-        r.raise_for_status()
-        with open(dst, "wb") as fh:
-            for chunk in r.iter_content(1 << 20):
-                fh.write(chunk)
-    return dst
+    if dst.exists():
+        return dst
+    last = None
+    for attempt in range(5):  # Drive 偶爾回 403/429/5xx，重試幾次
+        try:
+            with requests.get(f"{API}/{ref}", params={"alt": "media", "key": key}, stream=True, timeout=300) as r:
+                r.raise_for_status()
+                with open(dst, "wb") as fh:
+                    for chunk in r.iter_content(1 << 20):
+                        fh.write(chunk)
+            return dst
+        except Exception as e:  # noqa: BLE001
+            last = e
+            dst.unlink(missing_ok=True)
+            wait = 10 * (attempt + 1)
+            print(f"  下載失敗（第 {attempt + 1} 次）{item['name']}：{e}；{wait} 秒後重試", flush=True)
+            time.sleep(wait)
+    raise RuntimeError(f"下載失敗：{item['name']}：{last}")
 
 
 # ---------- 挑檔 ----------
@@ -100,6 +114,13 @@ def pick_monthly(files: list[dict], kind: str) -> dict[str, dict]:
 
 def parse_one(args):
     month, path, kind = args
+    try:
+        return _parse_one(month, path, kind), None
+    except Exception:  # noqa: BLE001
+        return (month, None), traceback.format_exc()
+
+
+def _parse_one(month, path, kind):
     df = pd.DataFrame(parse_pdf(path) if kind == "hosp" else parse_qty_pdf(path))
     if kind == "qty" and not df.empty:
         df = df.drop_duplicates("nhi_code")  # 同品項可能列在兩個藥理分類下
@@ -135,6 +156,7 @@ def main():
     manifest = {} if a.rebuild or not MANIFEST.exists() else json.loads(MANIFEST.read_text("utf-8"))
     tmp = Path(tempfile.mkdtemp())
     changed = False
+    failures: list[str] = []
 
     # 醫院代碼表
     for f in files:
@@ -163,10 +185,20 @@ def main():
             print(f"[{label}] 沒有新的月份。")
             continue
         print(f"[{label}] 需解析 {len(todo)} 個月份：{', '.join(sorted(todo))}")
-        jobs = [(m, str(fetch(f, tmp)), kind) for m, f in sorted(todo.items())]
+        jobs = []
+        for m, f in sorted(todo.items()):
+            try:
+                jobs.append((m, str(fetch(f, tmp)), kind))
+            except Exception as e:  # noqa: BLE001
+                failures.append(f"{m} {label}：{e}")
+                print(f"::warning::{m} {label} 下載失敗，略過：{e}", flush=True)
         with ProcessPoolExecutor(max_workers=a.workers) as ex:
-            for m, df in ex.map(parse_one, jobs):
-                print(f"  {m}: {len(df)} 品項")
+            for (m, df), err in ex.map(parse_one, jobs):
+                if err:
+                    failures.append(f"{m} {label}：解析失敗")
+                    print(f"::warning::{m} {label} 解析失敗，略過\n{err}", flush=True)
+                    continue
+                print(f"  {m}: {len(df)} 品項", flush=True)
                 if not table.empty:
                     table = table[table.month != m]
                 table = pd.concat([table, df], ignore_index=True)
@@ -175,12 +207,15 @@ def main():
                 table = table.sort_values(["month", "name", "nhi_code"]).reset_index(drop=True)
                 table.to_parquet(out_path, index=False, compression="zstd")  # 每完成一個月就存檔
                 months[m] = {"name": todo[m]["name"], "version": todo[m]["version"], "rows": len(df)}
+                manifest["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
         changed = True
 
     if changed:
         manifest["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
+    if failures:
+        print("::warning::以下月份未完成，下次同步會自動重試：" + "；".join(failures), flush=True)
     print("完成。" if changed else "無變更。")
 
 
